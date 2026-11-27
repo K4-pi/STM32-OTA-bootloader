@@ -4,8 +4,6 @@
 #include "stm32f4xx_hal.h"
 #include "stm32f4xx_hal_def.h"
 #include "stm32f4xx_hal_flash.h"
-// #include "stm32f4xx_hal_flash.h"
-// #include "stm32f4xx_hal_flash_ex.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -15,8 +13,11 @@
 
 bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t expected_crc);
 bool verify_firmware_chunk(uint8_t *data, uint32_t size, uint32_t expected_crc);
-HAL_StatusTypeDef write_flash(flash_block_t block, uint8_t *data, uint32_t size);
+HAL_StatusTypeDef erase_flash_sector(uint8_t sector);
+HAL_StatusTypeDef write_flash(uint32_t address, uint8_t *data, uint32_t size);
 inline HAL_StatusTypeDef write_app_header(const app_header_t *header);
+bool is_header_valid(const app_header_t *header);
+bool get_app_header(app_header_t *header);
 
 /**
  * @brief Read data at given address
@@ -28,16 +29,6 @@ inline HAL_StatusTypeDef write_app_header(const app_header_t *header);
 static inline uint32_t read_flash_word(uint32_t address) {
     return *(volatile uint32_t*)address;
 }
-
-/*
-TODO:
-    * MQTT server sends firmware by chunks, with CRC checksum of this chunk.
-    We calculate CRC checksum and compare it to the send one, if correct we 
-    write chunk to a flash region of a memory. After whole firmware send 
-    MQTT serwer sends image size and it's final checksum of a whole image,
-    we compare it and if no mistach we can start booting to a new firmware.
-
-*/
 
 /**
  * @brief Verify firmware CRC checksum by block
@@ -54,7 +45,7 @@ bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t
     CRC->CR = CRC_CR_RESET; // Reset before work
 
     uint32_t i = 0;
-    while (i < firmware_size) { 
+    while (i < firmware_size) {
         uint32_t value = read_flash_word(address + i);
 
         for (uint8_t j = 0; j < 4; j++) {
@@ -74,7 +65,7 @@ bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t
 /**
  * @brief Verify firmware CRC checksum by 1 KB chunks (chunk size = CHUNK_SIZE)
  *
- * @param data chunk data of a firmware 
+ * @param data chunk data of a firmware
  * @param size size of a chunk
  * @param expected_crc correct CRC checksum
  *
@@ -89,38 +80,50 @@ bool verify_firmware_chunk(uint8_t *data, uint32_t size, uint32_t expected_crc) 
     CRC->CR = CRC_CR_RESET; // Reset after work
 
     return (crc_value == expected_crc) ? true : false;
-}   
+}
 
 /**
- * @brief Write firmware data to flash memory
+ * @brief Erase flash sector data
  *
- * @param block which block write to (A/B)
- * @param data pointer to a data buffer
- * @param size size of a data buffer
+ * @param sector number of a sector
  *
- * @return HAL_StatusTypeDef
+ * @return bool
  */
-HAL_StatusTypeDef write_flash(flash_block_t block, uint8_t *data, uint32_t size) {
-    if (size >= OTA_MAX_IMAGE_SIZE) return HAL_ERROR; // Buffer bigger than block
-
+HAL_StatusTypeDef erase_flash_sector(uint8_t sector) {
     HAL_FLASH_Unlock();
 
     FLASH_EraseInitTypeDef erase_init;
     erase_init.TypeErase    = FLASH_TYPEERASE_SECTORS;
     erase_init.VoltageRange = FLASH_VOLTAGE_RANGE_3;
-    erase_init.NbSectors    = BANKSN_SECTORS;
+    erase_init.NbSectors    = (sector == META_SECTOR) ? 1 : BANKSN_SECTORS;
+    erase_init.Sector       = sector;
 
-    erase_init.Sector = (block == BLOCK_A) ? BLOCK_A_SECTOR : BLOCK_B_SECTOR;
-
-    // Erasing block before writeing new firmware to it
     uint32_t sector_err;
     if (HAL_FLASHEx_Erase(&erase_init, &sector_err) == HAL_ERROR) {
         HAL_FLASH_Lock();
         return HAL_FLASH_GetError();
     }
 
+    HAL_FLASH_Lock();
+    return HAL_OK;
+}
+
+/**
+ * @brief Write firmware data to flash memory
+ *
+ * @param address starting address
+ * @param sector flash sector
+ * @param data pointer to a data buffer
+ * @param size size of a data buffer
+ *
+ * @return HAL_StatusTypeDef
+ */
+HAL_StatusTypeDef write_flash(uint32_t address, uint8_t *data, uint32_t size) {
+    if (size >= OTA_MAX_IMAGE_SIZE) return HAL_ERROR; // Buffer bigger than block
+
+    HAL_FLASH_Unlock();
+
     // Writeing to block checking the size
-    uint32_t address = (block == BLOCK_A) ? BLOCK_A_BEGIN : BLOCK_B_BEGIN;
     uint32_t i = 0;
     while (i < size && (address + i) - address < OTA_MAX_IMAGE_SIZE) {
         HAL_StatusTypeDef s = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, address + i, data[i]);
@@ -137,14 +140,16 @@ HAL_StatusTypeDef write_flash(flash_block_t block, uint8_t *data, uint32_t size)
 }
 
 /**
- * @brief Write header to a flash memory
+ * @brief Erase meta flash sector and then write header to a flash memory
  *
  * @param header pointer to app_header_t struct which will be saved
  *
  * @return bool true - success, false - failure
  */
 inline HAL_StatusTypeDef write_app_header(const app_header_t *header) {
-    return write_flash(META_SECTOR, (uint8_t *)header, sizeof(*header));
+    if (erase_flash_sector(META_SECTOR) == HAL_ERROR) return HAL_ERROR; // TODO: Is it correct ?
+
+    return write_flash(META_BEGIN, (uint8_t *)header, sizeof(*header));
 }
 
 /**
@@ -157,7 +162,7 @@ inline HAL_StatusTypeDef write_app_header(const app_header_t *header) {
 bool is_header_valid(const app_header_t *header) {
     return header->magic == OTA_MAGIC &&
            header->size > 0 && header->size <= OTA_MAX_IMAGE_SIZE;
-           // add when crc function implemented  && header->crc == 
+           // add when crc function implemented  && header->crc ==
 }
 
 /**
