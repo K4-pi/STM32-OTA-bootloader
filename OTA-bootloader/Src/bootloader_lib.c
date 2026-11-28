@@ -2,106 +2,130 @@
 
 #include "stm32f407xx.h"
 #include "stm32f4xx_hal.h"
-#include "stm32f4xx_hal_def.h"
 #include "stm32f4xx_hal_flash.h"
+#include "stm32f4xx_hal_flash_ex.h"
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include <sys/types.h>
 #include <stdbool.h>
+
+static inline uint32_t read_flash_word(uint32_t address);
+static uint32_t crc32(const uint8_t *data, uint32_t size);
+static uint32_t flash_crc32(uint32_t address, uint32_t size);
 
 bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t expected_crc);
 bool verify_firmware_chunk(uint8_t *data, uint32_t size, uint32_t expected_crc);
 HAL_StatusTypeDef erase_flash_sector(uint8_t sector);
 HAL_StatusTypeDef write_flash(uint32_t address, uint8_t *data, uint32_t size);
-inline HAL_StatusTypeDef write_app_header(const app_header_t *header);
+HAL_StatusTypeDef write_app_header(flash_block_t block, const app_header_t *header);
 bool is_header_valid(const app_header_t *header);
-bool get_app_header(app_header_t *header);
+bool get_app_header(flash_block_t block, app_header_t *header);
+bool header_validate_image(flash_block_t block, const app_header_t *header);
+
+static uint32_t meta_highest_seq(void);
+static uint32_t meta_find_next_free_slot(void);
+HAL_StatusTypeDef meta_write(const boot_meta_t *m);
+bool meta_read_latest(boot_meta_t *out);
+HAL_StatusTypeDef meta_compact_and_erase(const boot_meta_t *latest);
 
 /**
- * @brief Read data at given address
- *
- * @param address address to read from
- *
- * @return value at address
+ * @brief Read a 32-bit word from flash.
+ * @param address must be 4-byte aligned.
  */
 static inline uint32_t read_flash_word(uint32_t address) {
-    return *(volatile uint32_t*)address;
+    return *(volatile uint32_t *)address;
 }
 
 /**
- * @brief Verify firmware CRC checksum by block
- *
- * @param block which block verify (A/B)
- * @param firmware_size size of a firmware to check
- * @param expected_crc correct CRC checksum
- *
- * @return bool
+ * @brief CRC32 of a RAM buffer using the hardware CRC unit.
+ *        Matches the byte-stream convention used by flash_crc32().
  */
-bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t expected_crc) {
-    uint32_t address = (block == BLOCK_A) ? BLOCK_A_BEGIN : BLOCK_B_BEGIN;
-
-    CRC->CR = CRC_CR_RESET; // Reset before work
-
-    uint32_t i = 0;
-    while (i < firmware_size) {
-        uint32_t value = read_flash_word(address + i);
-
-        for (uint8_t j = 0; j < 4; j++) {
-            CRC->DR = (uint8_t)(value & 0xFF);
-            value >>= 8U;
-        }
-
-        i += 4;
-    }
-
-    uint32_t crc_value = CRC->DR;
-    CRC->CR = CRC_CR_RESET; // Reset after work
-
-    return (crc_value == expected_crc) ? true : false;
-}
-
-/**
- * @brief Verify firmware CRC checksum by 1 KB chunks (chunk size = CHUNK_SIZE)
- *
- * @param data chunk data of a firmware
- * @param size size of a chunk
- * @param expected_crc correct CRC checksum
- *
- * @return bool
- */
-bool verify_firmware_chunk(uint8_t *data, uint32_t size, uint32_t expected_crc) {
+static uint32_t crc32(const uint8_t *data, uint32_t size) {
     CRC->CR = CRC_CR_RESET;
 
-    for (uint32_t i = 0; i < size; i++) CRC->DR = data[i];
+    for (uint32_t i = 0; i < size; i++) {
+        *(volatile uint8_t *)&CRC->DR = data[i]; // !!!
+    }
 
-    uint32_t crc_value = CRC->DR;
-    CRC->CR = CRC_CR_RESET; // Reset after work
+    uint32_t v = CRC->DR;
+    CRC->CR = CRC_CR_RESET;
 
-    return (crc_value == expected_crc) ? true : false;
+    return v;
 }
 
 /**
- * @brief Erase flash sector data
- *
- * @param sector number of a sector
- *
- * @return bool
+ * @brief CRC32 of a flash region, read back word-wise then fed as bytes
+ *        (little-endian) to the hardware CRC unit.
+ */
+static uint32_t flash_crc32(uint32_t address, uint32_t size) {
+    CRC->CR = CRC_CR_RESET;
+
+    uint32_t i = 0;
+    while (i + 4 <= size) {
+        uint32_t value = read_flash_word(address + i);
+        for (uint8_t j = 0; j < 4; j++) {
+            *(volatile uint8_t *)&CRC->DR = (uint8_t)(value & 0xFF);
+            value >>= 8U;
+        }
+        i += 4;
+    }
+    /* tail: 0-3 bytes, byte reads */
+    for (; i < size; i++) {
+        *(volatile uint8_t *)&CRC->DR = *(volatile const uint8_t *)(address + i);
+    }
+
+    uint32_t v = CRC->DR;
+    CRC->CR = CRC_CR_RESET;
+    return v;
+}
+
+/**
+ * @brief Verify firmware CRC of a whole slot by reading back from flash.
+ */
+bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t expected_crc) {
+    if (firmware_size == 0 || firmware_size > OTA_MAX_IMAGE_SIZE) return false;
+    uint32_t address = (block == BLOCK_A) ? BLOCK_A_BEGIN : BLOCK_B_BEGIN;
+    address += IMAGE_OFFSET;
+    return flash_crc32(address, firmware_size) == expected_crc;
+}
+
+/**
+ * @brief Verify CRC of a chunk still in RAM (before writing to flash).
+ */
+bool verify_firmware_chunk(uint8_t *data, uint32_t size, uint32_t expected_crc) {
+    if (size == 0) return false;
+    return crc32(data, size) == expected_crc;
+}
+
+/* ============================================================ */
+/* Erase / write primitives                                     */
+/* ============================================================ */
+
+/**
+ * @brief Erase a single flash sector.
+ * @param sector FLASH_SECTOR_x (0..7 on F407xE).
  */
 HAL_StatusTypeDef erase_flash_sector(uint8_t sector) {
     HAL_FLASH_Unlock();
 
     FLASH_EraseInitTypeDef erase_init;
     erase_init.TypeErase    = FLASH_TYPEERASE_SECTORS;
-    erase_init.VoltageRange = FLASH_VOLTAGE_RANGE_3;
-    erase_init.NbSectors    = (sector == META_SECTOR) ? 1 : BANKSN_SECTORS;
+    erase_init.Banks        = FLASH_BANK_1;   /* F407 has only one bank */
     erase_init.Sector       = sector;
+    erase_init.NbSectors    = 1;              /* one sector per call */
+    erase_init.VoltageRange = FLASH_VOLTAGE_RANGE_3;
 
-    uint32_t sector_err;
-    if (HAL_FLASHEx_Erase(&erase_init, &sector_err) == HAL_ERROR) {
+    uint32_t sector_err = 0;
+    HAL_StatusTypeDef s = HAL_FLASHEx_Erase(&erase_init, &sector_err);
+    if (s != HAL_OK) {
         HAL_FLASH_Lock();
-        return HAL_FLASH_GetError();
+        return HAL_ERROR;
+    }
+    /* HAL returns 0xFFFFFFFF in sector_err on success. */
+    if (sector_err != 0xFFFFFFFFU) {
+        HAL_FLASH_Lock();
+        return HAL_ERROR;
     }
 
     HAL_FLASH_Lock();
@@ -109,71 +133,189 @@ HAL_StatusTypeDef erase_flash_sector(uint8_t sector) {
 }
 
 /**
- * @brief Write firmware data to flash memory
- *
- * @param address starting address
- * @param sector flash sector
- * @param data pointer to a data buffer
- * @param size size of a data buffer
- *
- * @return HAL_StatusTypeDef
+ * @brief Erase all sectors spanned by a slot.
+ */
+HAL_StatusTypeDef erase_block(flash_block_t block) {
+    uint8_t first;
+    uint8_t count;
+    if (block == BLOCK_A) { first = BLOCK_A_SECTOR; count = BLOCK_A_SECTOR_COUNT; }
+    else                   { first = BLOCK_B_SECTOR; count = BLOCK_B_SECTOR_COUNT; }
+
+    for (uint8_t i = 0; i < count; i++) {
+        if (erase_flash_sector(first + i) != HAL_OK) return HAL_ERROR;
+    }
+    return HAL_OK;
+}
+
+/**
+ * @brief Write a byte buffer to flash, byte-program mode.
+ *        Caller is responsible for erasing the range first and for
+ *        keeping the address inside a slot / META region.
  */
 HAL_StatusTypeDef write_flash(uint32_t address, uint8_t *data, uint32_t size) {
-    if (size >= OTA_MAX_IMAGE_SIZE) return HAL_ERROR; // Buffer bigger than block
+    if (size == 0 || size > OTA_MAX_IMAGE_SIZE) return HAL_ERROR;
 
     HAL_FLASH_Unlock();
-
-    // Writeing to block checking the size
-    uint32_t i = 0;
-    while (i < size && (address + i) - address < OTA_MAX_IMAGE_SIZE) {
-        HAL_StatusTypeDef s = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, address + i, data[i]);
-        i += 4;
-
-        if (s == HAL_ERROR) {
+    for (uint32_t i = 0; i < size; i++) {
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_BYTE, address + i, data[i]) != HAL_OK) {
             HAL_FLASH_Lock();
-            return HAL_FLASH_GetError();
+            return HAL_ERROR;
         }
     }
-
     HAL_FLASH_Lock();
     return HAL_OK;
 }
 
-/**
- * @brief Erase meta flash sector and then write header to a flash memory
- *
- * @param header pointer to app_header_t struct which will be saved
- *
- * @return bool true - success, false - failure
- */
-inline HAL_StatusTypeDef write_app_header(const app_header_t *header) {
-    if (erase_flash_sector(META_SECTOR) == HAL_ERROR) return HAL_ERROR; // TODO: Is it correct ?
+/* ============================================================ */
+/* Per-slot app header (lives at the slot base, not in META)    */
+/* ============================================================ */
 
-    return write_flash(META_BEGIN, (uint8_t *)header, sizeof(*header));
+static uint32_t block_base(flash_block_t block) {
+    return (block == BLOCK_A) ? BLOCK_A_BEGIN : BLOCK_B_BEGIN;
 }
 
 /**
- * @brief Validate header based on it's data
- *
- * @param header pointer to app_header_t struct to validate
- *
- * @return bool true - success, false - failure
+ * @brief Erase the slot and write the image header at its base.
+ *        Image bytes themselves are written separately during the
+ *        update flow (chunk by chunk), NOT here.
+ */
+HAL_StatusTypeDef write_app_header(flash_block_t block, const app_header_t *header) {
+    if (!is_header_valid(header)) return HAL_ERROR;
+
+    /* Header lives in the first IMAGE_OFFSET bytes of the slot.
+     * The slot must already be erased by the update flow before the
+     * header is committed; we do NOT erase here to avoid wiping image
+     * bytes that may already have been written. */
+    return write_flash(block_base(block), (uint8_t *)header, sizeof(*header));
+}
+
+/**
+ * @brief Structural header validation (no image CRC check).
+ *        Use header_validate_image() for full validation.
  */
 bool is_header_valid(const app_header_t *header) {
-    return header->magic == OTA_MAGIC &&
-           header->size > 0 && header->size <= OTA_MAX_IMAGE_SIZE;
-           // add when crc function implemented  && header->crc ==
+    if (header->magic != OTA_MAGIC) return false;
+    if (header->size == 0 || header->size > OTA_MAX_IMAGE_SIZE) return false;
+    return true;
 }
 
 /**
- * @brief Get app header from flash memory
- *
- * @param header pointer to app_header_t struct to save data to
- *
- * @return bool true - success, false - failure
+ * @brief Full validation: structural check + read-back CRC of the image.
  */
-bool get_app_header(app_header_t *header) {
-    memcpy(header, (void *)META_BEGIN, sizeof(*header));
+bool header_validate_image(flash_block_t block, const app_header_t *header) {
+    if (!is_header_valid(header)) return false;
+    uint32_t base = block_base(block) + IMAGE_OFFSET;
+    return flash_crc32(base, header->size) == header->crc;
+}
 
-    return (is_header_valid(header)) ? true : false;
+/**
+ * @brief Load the app header from a slot's base into *header.
+ * @return true if structurally valid.
+ */
+bool get_app_header(flash_block_t block, app_header_t *header) {
+    memcpy(header, (const void *)block_base(block), sizeof(*header));
+    return is_header_valid(header);
+}
+
+/* ============================================================ */
+/* Boot metadata (META sector) — append-ring, power-cut safe    */
+/* ============================================================ */
+
+/* A record is "blank" when its magic field reads 0xFFFFFFFF (erased flash). */
+static bool meta_record_blank(uint32_t slot) {
+    return read_flash_word(META_BEGIN + slot * META_RECORD_SIZE) == 0xFFFFFFFFU;
+}
+
+static bool meta_record_valid(const boot_meta_t *r) {
+    if (r->magic != META_MAGIC) return false;
+    uint32_t c = crc32((const uint8_t *)r, offsetof(boot_meta_t, crc));
+    return c == r->crc;
+}
+
+/**
+ * @brief Find the first free (0xFFFFFFFF) record slot, or META_RECORDS if full.
+ */
+static uint32_t meta_find_next_free_slot(void) {
+    for (uint32_t i = 0; i < META_RECORDS; i++) {
+        if (meta_record_blank(i)) return i;
+    }
+    return META_RECORDS;
+}
+
+/**
+ * @brief Highest valid seq currently in the META sector (0 if none).
+ */
+static uint32_t meta_highest_seq(void) {
+    uint32_t best = 0;
+    for (uint32_t i = 0; i < META_RECORDS; i++) {
+        boot_meta_t r;
+        memcpy(&r, (const void *)(META_BEGIN + i * META_RECORD_SIZE), sizeof r);
+        if (meta_record_valid(&r) && r.seq > best) best = r.seq;
+    }
+    return best;
+}
+
+/**
+ * @brief Read the newest valid META record.
+ * @return true if a valid record was found.
+ */
+bool meta_read_latest(boot_meta_t *out) {
+    bool found = false;
+    uint32_t best_seq = 0;
+    boot_meta_t best;
+
+    for (uint32_t i = 0; i < META_RECORDS; i++) {
+        boot_meta_t r;
+        memcpy(&r, (const void *)(META_BEGIN + i * META_RECORD_SIZE), sizeof r);
+
+        if (!meta_record_valid(&r)) continue;
+
+        if (!found || r.seq > best_seq) {
+            best = r;
+            best_seq = r.seq;
+            found = true;
+        }
+    }
+    if (found) *out = best;
+
+    return found;
+}
+
+/**
+ * @brief Compact the META sector: erase it and rewrite a single record
+ *        (the latest valid one) at slot 0. Called only when the ring
+ *        is full. The latest record is passed in so we don't lose it
+ *        across the erase.
+ */
+HAL_StatusTypeDef meta_compact_and_erase(const boot_meta_t *latest) {
+    if (erase_flash_sector(META_SECTOR) != HAL_OK) return HAL_ERROR;
+
+    boot_meta_t rec = *latest;
+    rec.seq = 1;
+    rec.crc = crc32((const uint8_t *)&rec, offsetof(boot_meta_t, crc));
+    return write_flash(META_BEGIN, (uint8_t *)&rec, sizeof rec);
+}
+
+/**
+ * @brief Append a new META record. Never erases to commit — writes to the
+ *        next free slot instead. Compacts only when the ring is full.
+ */
+HAL_StatusTypeDef meta_write(const boot_meta_t *m) {
+    uint32_t slot = meta_find_next_free_slot();
+
+    if (slot >= META_RECORDS) {
+        // Ring full, we will erase meta and store latest record
+        boot_meta_t latest;
+        if (!meta_read_latest(&latest)) return HAL_ERROR;
+        if (meta_compact_and_erase(&latest) != HAL_OK) return HAL_ERROR;
+        slot = 1;  // reset slot value
+    }
+
+    boot_meta_t rec = *m;
+    rec.magic = META_MAGIC;
+    rec.seq   = meta_highest_seq() + 1;
+    rec.crc   = crc32((const uint8_t *)&rec, offsetof(boot_meta_t, crc));
+
+    return write_flash(META_BEGIN + slot * META_RECORD_SIZE,
+                       (uint8_t *)&rec, sizeof rec);
 }
