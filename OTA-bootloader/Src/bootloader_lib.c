@@ -32,6 +32,7 @@ HAL_StatusTypeDef meta_compact_and_erase(const boot_meta_t *latest);
 /**
  * @brief Read a 32-bit word from flash.
  * @param address must be 4-byte aligned.
+ * @return the 32-bit value at address.
  */
 static inline uint32_t read_flash_word(uint32_t address) {
     return *(volatile uint32_t *)address;
@@ -39,7 +40,9 @@ static inline uint32_t read_flash_word(uint32_t address) {
 
 /**
  * @brief CRC32 of a RAM buffer using the hardware CRC unit.
- *        Matches the byte-stream convention used by flash_crc32().
+ * @param data buffer to checksum.
+ * @param size number of bytes in data.
+ * @return CRC32 value.
  */
 static uint32_t crc32(const uint8_t *data, uint32_t size) {
     CRC->CR = CRC_CR_RESET;
@@ -55,8 +58,10 @@ static uint32_t crc32(const uint8_t *data, uint32_t size) {
 }
 
 /**
- * @brief CRC32 of a flash region, read back word-wise then fed as bytes
- *        (little-endian) to the hardware CRC unit.
+ * @brief CRC32 of a flash region, read back word-wise then fed as bytes.
+ * @param address start address (4-byte aligned for the word loop).
+ * @param size number of bytes to checksum.
+ * @return CRC32 value.
  */
 static uint32_t flash_crc32(uint32_t address, uint32_t size) {
     CRC->CR = CRC_CR_RESET;
@@ -82,6 +87,10 @@ static uint32_t flash_crc32(uint32_t address, uint32_t size) {
 
 /**
  * @brief Verify firmware CRC of a whole slot by reading back from flash.
+ * @param block which slot to verify (BLOCK_A / BLOCK_B).
+ * @param firmware_size image length in bytes.
+ * @param expected_crc correct CRC32 value.
+ * @return true if the slot's image CRC matches expected_crc.
  */
 bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t expected_crc) {
     if (firmware_size == 0 || firmware_size > OTA_MAX_IMAGE_SIZE) return false;
@@ -92,15 +101,15 @@ bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t
 
 /**
  * @brief Verify CRC of a chunk still in RAM (before writing to flash).
+ * @param data chunk data of a firmware.
+ * @param size size of a chunk.
+ * @param expected_crc correct CRC32 value.
+ * @return true if the chunk's CRC matches expected_crc.
  */
 bool verify_firmware_chunk(uint8_t *data, uint32_t size, uint32_t expected_crc) {
     if (size == 0) return false;
     return crc32(data, size) == expected_crc;
 }
-
-/* ============================================================ */
-/* Erase / write primitives                                     */
-/* ============================================================ */
 
 /**
  * @brief Erase a single flash sector.
@@ -111,9 +120,9 @@ HAL_StatusTypeDef erase_flash_sector(uint8_t sector) {
 
     FLASH_EraseInitTypeDef erase_init;
     erase_init.TypeErase    = FLASH_TYPEERASE_SECTORS;
-    erase_init.Banks        = FLASH_BANK_1;   /* F407 has only one bank */
+    erase_init.Banks        = FLASH_BANK_1;
     erase_init.Sector       = sector;
-    erase_init.NbSectors    = 1;              /* one sector per call */
+    erase_init.NbSectors    = 1; // one sector per call
     erase_init.VoltageRange = FLASH_VOLTAGE_RANGE_3;
 
     uint32_t sector_err = 0;
@@ -134,6 +143,8 @@ HAL_StatusTypeDef erase_flash_sector(uint8_t sector) {
 
 /**
  * @brief Erase all sectors spanned by a slot.
+ * @param block which slot to erase (BLOCK_A / BLOCK_B).
+ * @return HAL_OK on success, HAL_ERROR otherwise.
  */
 HAL_StatusTypeDef erase_block(flash_block_t block) {
     uint8_t first;
@@ -148,9 +159,12 @@ HAL_StatusTypeDef erase_block(flash_block_t block) {
 }
 
 /**
- * @brief Write a byte buffer to flash, byte-program mode.
- *        Caller is responsible for erasing the range first and for
- *        keeping the address inside a slot / META region.
+ * @brief Write a byte buffer to flash using byte-program mode.
+ * @param address starting address.
+ * @param data pointer to a data buffer.
+ * @param size size of a data buffer.
+ * @return HAL_OK on success, HAL_ERROR otherwise.
+ * @note Caller must erase the range first and keep the address inside a slot / META region.
  */
 HAL_StatusTypeDef write_flash(uint32_t address, uint8_t *data, uint32_t size) {
     if (size == 0 || size > OTA_MAX_IMAGE_SIZE) return HAL_ERROR;
@@ -166,32 +180,34 @@ HAL_StatusTypeDef write_flash(uint32_t address, uint8_t *data, uint32_t size) {
     return HAL_OK;
 }
 
-/* ============================================================ */
-/* Per-slot app header (lives at the slot base, not in META)    */
-/* ============================================================ */
-
 static uint32_t block_base(flash_block_t block) {
     return (block == BLOCK_A) ? BLOCK_A_BEGIN : BLOCK_B_BEGIN;
 }
 
 /**
- * @brief Erase the slot and write the image header at its base.
- *        Image bytes themselves are written separately during the
- *        update flow (chunk by chunk), NOT here.
+ * @brief Write the image header at a slot's base.
+ * @param block which slot the header belongs to.
+ * @param header pointer to app_header_t struct to save.
+ * @return HAL_OK on success, HAL_ERROR otherwise.
+ *
+ * @note Image bytes are written separately during the update flow. The slot
+ *       must already be erased before the header is committed.
  */
 HAL_StatusTypeDef write_app_header(flash_block_t block, const app_header_t *header) {
     if (!is_header_valid(header)) return HAL_ERROR;
 
     /* Header lives in the first IMAGE_OFFSET bytes of the slot.
      * The slot must already be erased by the update flow before the
-     * header is committed; we do NOT erase here to avoid wiping image
-     * bytes that may already have been written. */
+     * header is committed, we do NOT erase here to avoid wiping image
+     * bytes that may already have been written.
+     */
     return write_flash(block_base(block), (uint8_t *)header, sizeof(*header));
 }
 
 /**
  * @brief Structural header validation (no image CRC check).
- *        Use header_validate_image() for full validation.
+ * @param header pointer to app_header_t struct to validate.
+ * @return true if magic and size are valid.
  */
 bool is_header_valid(const app_header_t *header) {
     if (header->magic != OTA_MAGIC) return false;
@@ -201,6 +217,9 @@ bool is_header_valid(const app_header_t *header) {
 
 /**
  * @brief Full validation: structural check + read-back CRC of the image.
+ * @param block which slot the header belongs to.
+ * @param header pointer to app_header_t struct to validate.
+ * @return true if the header is structurally valid and the image CRC matches.
  */
 bool header_validate_image(flash_block_t block, const app_header_t *header) {
     if (!is_header_valid(header)) return false;
@@ -210,6 +229,8 @@ bool header_validate_image(flash_block_t block, const app_header_t *header) {
 
 /**
  * @brief Load the app header from a slot's base into *header.
+ * @param block which slot to read from.
+ * @param header pointer to app_header_t struct to save data to.
  * @return true if structurally valid.
  */
 bool get_app_header(flash_block_t block, app_header_t *header) {
@@ -217,11 +238,9 @@ bool get_app_header(flash_block_t block, app_header_t *header) {
     return is_header_valid(header);
 }
 
-/* ============================================================ */
-/* Boot metadata (META sector) — append-ring, power-cut safe    */
-/* ============================================================ */
+// Boot metadata (META sector)
 
-/* A record is "blank" when its magic field reads 0xFFFFFFFF (erased flash). */
+// A record is "blank" when its magic field reads 0xFFFFFFFF (erased flash)
 static bool meta_record_blank(uint32_t slot) {
     return read_flash_word(META_BEGIN + slot * META_RECORD_SIZE) == 0xFFFFFFFFU;
 }
@@ -233,7 +252,8 @@ static bool meta_record_valid(const boot_meta_t *r) {
 }
 
 /**
- * @brief Find the first free (0xFFFFFFFF) record slot, or META_RECORDS if full.
+ * @brief Find the first free (0xFFFFFFFF) record slot.
+ * @return slot index, or META_RECORDS if the ring is full.
  */
 static uint32_t meta_find_next_free_slot(void) {
     for (uint32_t i = 0; i < META_RECORDS; i++) {
@@ -243,7 +263,8 @@ static uint32_t meta_find_next_free_slot(void) {
 }
 
 /**
- * @brief Highest valid seq currently in the META sector (0 if none).
+ * @brief Highest valid seq currently in the META sector.
+ * @return the highest seq value, or 0 if no valid record exists.
  */
 static uint32_t meta_highest_seq(void) {
     uint32_t best = 0;
@@ -257,6 +278,7 @@ static uint32_t meta_highest_seq(void) {
 
 /**
  * @brief Read the newest valid META record.
+ * @param out pointer to boot_meta_t struct to save data to.
  * @return true if a valid record was found.
  */
 bool meta_read_latest(boot_meta_t *out) {
@@ -282,10 +304,12 @@ bool meta_read_latest(boot_meta_t *out) {
 }
 
 /**
- * @brief Compact the META sector: erase it and rewrite a single record
- *        (the latest valid one) at slot 0. Called only when the ring
- *        is full. The latest record is passed in so we don't lose it
- *        across the erase.
+ * @brief Compact the META sector by erasing it and rewriting the latest record.
+ * @param latest pointer to the latest valid boot_meta_t record.
+ * @return HAL_OK on success, HAL_ERROR otherwise.
+ *
+ * @note Called only when the ring is full. The latest record is passed in so
+ *       we don't lose it across the erase.
  */
 HAL_StatusTypeDef meta_compact_and_erase(const boot_meta_t *latest) {
     if (erase_flash_sector(META_SECTOR) != HAL_OK) return HAL_ERROR;
@@ -297,8 +321,11 @@ HAL_StatusTypeDef meta_compact_and_erase(const boot_meta_t *latest) {
 }
 
 /**
- * @brief Append a new META record. Never erases to commit — writes to the
- *        next free slot instead. Compacts only when the ring is full.
+ * @brief Append a new META record without erasing to commit.
+ * @param m pointer to boot_meta_t record to append.
+ * @return HAL_OK on success, HAL_ERROR otherwise.
+ *
+ * @note Writes to the next free slot. Compacts only when the ring is full.
  */
 HAL_StatusTypeDef meta_write(const boot_meta_t *m) {
     uint32_t slot = meta_find_next_free_slot();
