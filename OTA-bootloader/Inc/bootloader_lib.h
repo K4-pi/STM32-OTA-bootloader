@@ -75,19 +75,15 @@ typedef enum {
  * One META record. The META sector holds a ring of these records,
  * the newest valid record (highest seq, magic + crc ok).
  * Torn writes produce a bad crc and are skipped, so a power cut mid-write
- * leaves the previous record intact and readable.
+ * leaves the previous record intact and readable
  */
 typedef struct {
     uint32_t magic;        /* META_MAGIC                        */
     uint32_t active_slot;  /* 0=A, 1=B — which slot to boot     */
     uint32_t state;        /* meta_state_t                      */
     uint32_t retry_count;  /* failed trial boots so far         */
-    uint32_t size_a;       /* image bytes in slot A, 0 if empty */
-    uint32_t size_b;       /* image bytes in slot B, 0 if empty */
-    uint32_t crc_a;        /* CRC32 of slot A image             */
-    uint32_t crc_b;        /* CRC32 of slot B image             */
     uint32_t seq;          /* monotonic, newest record wins     */
-    uint32_t crc;          /* CRC32 of the 9 fields above       */
+    uint32_t crc;          /* CRC32 of the 5 fields above       */
 } boot_meta_t;
 
 #define META_RECORD_SIZE sizeof(boot_meta_t)
