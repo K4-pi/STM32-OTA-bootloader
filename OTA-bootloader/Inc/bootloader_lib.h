@@ -1,7 +1,10 @@
 #ifndef __BOOTLOADER_LIB_H
 #define __BOOTLOADER_LIB_H
 
+#include "stm32f4xx_hal.h"
+
 #include <stdint.h>
+#include <stdbool.h>
 
 /*
  * Flash sectors
@@ -88,5 +91,18 @@ typedef struct {
 
 #define META_RECORD_SIZE sizeof(boot_meta_t)
 #define META_RECORDS (K(16) / META_RECORD_SIZE)
+
+bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t expected_crc);
+bool verify_firmware_chunk(uint8_t *data, uint32_t size, uint32_t expected_crc);
+HAL_StatusTypeDef erase_flash_sector(uint8_t sector);
+HAL_StatusTypeDef write_flash(uint32_t address, uint8_t *data, uint32_t size);
+HAL_StatusTypeDef write_app_header(flash_block_t block, const app_header_t *header);
+bool is_header_valid(const app_header_t *header);
+bool get_app_header(flash_block_t block, app_header_t *header);
+bool header_validate_image(flash_block_t block, const app_header_t *header);
+
+HAL_StatusTypeDef meta_write(const boot_meta_t *m);
+bool meta_read_latest(boot_meta_t *out, uint32_t *meta_address);
+HAL_StatusTypeDef meta_compact_and_erase(const boot_meta_t *latest);
 
 #endif

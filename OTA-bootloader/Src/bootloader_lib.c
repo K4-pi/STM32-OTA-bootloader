@@ -13,21 +13,8 @@
 static inline uint32_t read_flash_word(uint32_t address);
 static uint32_t crc32(const uint8_t *data, uint32_t size);
 static uint32_t flash_crc32(uint32_t address, uint32_t size);
-
-bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t expected_crc);
-bool verify_firmware_chunk(uint8_t *data, uint32_t size, uint32_t expected_crc);
-HAL_StatusTypeDef erase_flash_sector(uint8_t sector);
-HAL_StatusTypeDef write_flash(uint32_t address, uint8_t *data, uint32_t size);
-HAL_StatusTypeDef write_app_header(flash_block_t block, const app_header_t *header);
-bool is_header_valid(const app_header_t *header);
-bool get_app_header(flash_block_t block, app_header_t *header);
-bool header_validate_image(flash_block_t block, const app_header_t *header);
-
 static uint32_t meta_highest_seq(void);
 static uint32_t meta_find_next_free_slot(void);
-HAL_StatusTypeDef meta_write(const boot_meta_t *m);
-bool meta_read_latest(boot_meta_t *out);
-HAL_StatusTypeDef meta_compact_and_erase(const boot_meta_t *latest);
 
 /**
  * @brief Read a 32-bit word from flash.
@@ -279,16 +266,19 @@ static uint32_t meta_highest_seq(void) {
 /**
  * @brief Read the newest valid META record.
  * @param out pointer to boot_meta_t struct to save data to.
+ * @param meta_address address of latest boot_meta_t, pass NULL if you don't need it.
  * @return true if a valid record was found.
  */
-bool meta_read_latest(boot_meta_t *out) {
+bool meta_read_latest(boot_meta_t *out, uint32_t *meta_address) {
     bool found = false;
     uint32_t best_seq = 0;
+    uint32_t address = 0x0;
     boot_meta_t best;
 
     for (uint32_t i = 0; i < META_RECORDS; i++) {
         boot_meta_t r;
-        memcpy(&r, (const void *)(META_BEGIN + i * META_RECORD_SIZE), sizeof r);
+        address = META_BEGIN + i * META_RECORD_SIZE;
+        memcpy(&r, (const void *)(address), sizeof r);
 
         if (!meta_record_valid(&r)) continue;
 
@@ -298,7 +288,10 @@ bool meta_read_latest(boot_meta_t *out) {
             found = true;
         }
     }
-    if (found) *out = best;
+    if (found) {
+        *out = best;
+        if (meta_address != NULL) *meta_address = address;
+    }
 
     return found;
 }
@@ -333,7 +326,8 @@ HAL_StatusTypeDef meta_write(const boot_meta_t *m) {
     if (slot >= META_RECORDS) {
         // Ring full, we will erase meta and store latest record
         boot_meta_t latest;
-        if (!meta_read_latest(&latest)) return HAL_ERROR;
+
+        if (!meta_read_latest(&latest, NULL)) return HAL_ERROR;
         if (meta_compact_and_erase(&latest) != HAL_OK) return HAL_ERROR;
         slot = 1;  // reset slot value
     }
