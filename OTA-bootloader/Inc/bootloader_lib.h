@@ -105,4 +105,6 @@ HAL_StatusTypeDef meta_write(const boot_meta_t *m);
 bool meta_read_latest(boot_meta_t *out, uint32_t *meta_address);
 HAL_StatusTypeDef meta_compact_and_erase(const boot_meta_t *latest);
 
+void vtor_jump(flash_block_t block);
+
 #endif

@@ -18,6 +18,9 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "bootloader_lib.h"
+#include "stm32f4xx.h"
+#include <stdint.h>
 
 void SystemClock_Config(void);
 
@@ -34,10 +37,71 @@ int main(void)
     SystemClock_Config();
 
     /* Initialize all configured peripherals */
+    __HAL_RCC_CRC_CLK_ENABLE();
+
+    boot_meta_t meta_data;
+    uint32_t address;
 
     while (1)
     {
+        bool result = meta_read_latest(&meta_data, &address);
+        if (!result) continue; // No valid meta, need to flash manually
 
+        if (meta_data.retry_count >= META_RETRY_LIMIT) {
+            meta_data.state = META_STATE_ROLLED_BACK;
+            meta_data.retry_count = 0;
+            meta_write(&meta_data);
+            continue;
+        }
+
+        switch (meta_data.state) {
+            case META_STATE_BLANK:
+                meta_data.state = META_STATE_ROLLED_BACK;
+                meta_data.retry_count = 0;
+                meta_write(&meta_data);
+                continue;
+
+            case META_STATE_TRIAL: // We need to check image
+                app_header_t app_header;
+                
+                if (!get_app_header(meta_data.active_slot, &app_header)) {
+                    meta_data.retry_count++;
+                    meta_write(&meta_data);
+                    continue;
+                }
+
+                bool is_image_valid = verify_firmware_block(meta_data.active_slot, app_header.size, app_header.crc);
+                if (!is_image_valid) {
+                    meta_data.retry_count++;
+                    meta_write(&meta_data);
+                    continue;
+                }
+
+                meta_data.state = META_STATE_CONFIRMED;
+                meta_data.retry_count = 0;
+                meta_write(&meta_data);
+
+                break;
+
+            case META_STATE_ROLLED_BACK: // We switch slot and prepare for trial
+                meta_data.active_slot = (meta_data.active_slot == 0) ? 1 : 0;
+                meta_data.state = META_STATE_TRIAL;
+
+                meta_write(&meta_data);
+                break;
+
+            case META_STATE_CONFIRMED:
+                vtor_jump(meta_data.active_slot);
+
+                // vtor_jump ONLY returns if error happend
+                meta_data.retry_count++;
+                meta_write(&meta_data);
+
+                return ERROR; 
+
+            default:
+                return ERROR;
+        }
     }
 }
 

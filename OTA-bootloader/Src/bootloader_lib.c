@@ -340,3 +340,15 @@ HAL_StatusTypeDef meta_write(const boot_meta_t *m) {
     return write_flash(META_BEGIN + slot * META_RECORD_SIZE,
                        (uint8_t *)&rec, sizeof rec);
 }
+
+void vtor_jump(flash_block_t block) {
+    __disable_irq();
+    
+    uint32_t block_base = (block == BLOCK_A) ? BLOCK_A_BEGIN : BLOCK_B_BEGIN;
+
+    uint32_t *vt = (uint32_t *)(block_base + IMAGE_OFFSET);
+    SCB->VTOR = (uint32_t)vt;
+
+    __set_MSP(vt[0]);
+    ((void (*)(void))vt[1])(); // We call app's entry function
+}
