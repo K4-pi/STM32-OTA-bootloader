@@ -96,9 +96,6 @@ int main(void)
                 vtor_jump(meta_data.active_slot);
 
                 // vtor_jump ONLY returns if error happend
-                meta_data.retry_count++;
-                meta_write(&meta_data);
-
                 return ERROR; 
 
             default:
