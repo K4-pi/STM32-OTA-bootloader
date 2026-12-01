@@ -362,6 +362,13 @@ HAL_StatusTypeDef meta_write(const boot_meta_t *m) {
                        (uint8_t *)&rec, sizeof rec);
 }
 
+/**
+ * @brief Jump to the beginning of application in specified block.
+ * @param block A or B
+ *
+ * @note Disables interrupts, changes vtable with stack, enables interrupts and 
+ *       executes appliaction.
+ */
 void vtor_jump(flash_block_t block) {
     __disable_irq();
     
@@ -371,5 +378,6 @@ void vtor_jump(flash_block_t block) {
     SCB->VTOR = (uint32_t)vt;
 
     __set_MSP(vt[0]);
+    __enable_irq();
     ((void (*)(void))vt[1])(); // We call app's entry function
 }
