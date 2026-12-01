@@ -77,11 +77,13 @@ int main(void)
                     continue;
                 }
 
-                meta_data.state = META_STATE_CONFIRMED;
-                meta_data.retry_count = 0;
-                meta_write(&meta_data);
+                meta_data.retry_count++;
+                if (meta_write(&meta_data) != HAL_OK) {
+                    return ERROR;
+                }
 
-                break;
+                vtor_jump(meta_data.active_slot);
+                return ERROR; // jump returned, failed trial
 
             case META_STATE_ROLLED_BACK: // We switch slot and prepare for trial
                 meta_data.active_slot = (meta_data.active_slot == 0) ? 1 : 0;
