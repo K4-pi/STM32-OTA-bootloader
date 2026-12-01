@@ -272,12 +272,12 @@ static uint32_t meta_highest_seq(void) {
 bool meta_read_latest(boot_meta_t *out, uint32_t *meta_address) {
     bool found = false;
     uint32_t best_seq = 0;
-    uint32_t address = 0x0;
+    uint32_t best_address = 0x0;
     boot_meta_t best;
 
     for (uint32_t i = 0; i < META_RECORDS; i++) {
         boot_meta_t r;
-        address = META_BEGIN + i * META_RECORD_SIZE;
+        uint32_t address = META_BEGIN + i * META_RECORD_SIZE;
         memcpy(&r, (const void *)(address), sizeof r);
 
         if (!meta_record_valid(&r)) continue;
@@ -285,12 +285,13 @@ bool meta_read_latest(boot_meta_t *out, uint32_t *meta_address) {
         if (!found || r.seq > best_seq) {
             best = r;
             best_seq = r.seq;
+            best_address = address;
             found = true;
         }
     }
     if (found) {
         *out = best;
-        if (meta_address != NULL) *meta_address = address;
+        if (meta_address != NULL) *meta_address = best_address;
     }
 
     return found;
