@@ -11,8 +11,8 @@
 #include <stdbool.h>
 
 static inline uint32_t read_flash_word(uint32_t address);
-static uint32_t crc32(const uint8_t *data, uint32_t size);
-static uint32_t flash_crc32(uint32_t address, uint32_t size);
+static uint32_t byte_crc32(const uint8_t *data, uint32_t size);
+static uint32_t word_crc32(uint32_t address, uint32_t size);
 static uint32_t meta_highest_seq(void);
 static uint32_t meta_find_next_free_slot(void);
 
@@ -30,41 +30,61 @@ static inline uint32_t read_flash_word(uint32_t address) {
  * @param data buffer to checksum.
  * @param size number of bytes in data.
  * @return CRC32 value.
+ *
+ * @note The F4 CRC unit consumes a 32-bit word MSB-first. Words are
+ *       assembled big-endian so the hardware sees bytes in memory order.
+ *       A trailing 1-3 bytes are zero-padded, matching the host-side packer.
  */
-static uint32_t crc32(const uint8_t *data, uint32_t size) {
-    CRC->CR = CRC_CR_RESET;
-
-    for (uint32_t i = 0; i < size; i++) {
-        *(volatile uint8_t *)&CRC->DR = data[i]; // !!!
-    }
-
-    uint32_t v = CRC->DR;
-    CRC->CR = CRC_CR_RESET;
-
-    return v;
-}
-
-/**
- * @brief CRC32 of a flash region, read back word-wise then fed as bytes.
- * @param address start address (4-byte aligned for the word loop).
- * @param size number of bytes to checksum.
- * @return CRC32 value.
- */
-static uint32_t flash_crc32(uint32_t address, uint32_t size) {
+static uint32_t byte_crc32(const uint8_t *data, uint32_t size) {
     CRC->CR = CRC_CR_RESET;
 
     uint32_t i = 0;
     while (i + 4 <= size) {
-        uint32_t value = read_flash_word(address + i);
-        for (uint8_t j = 0; j < 4; j++) {
-            *(volatile uint8_t *)&CRC->DR = (uint8_t)(value & 0xFF);
-            value >>= 8U;
-        }
+        uint32_t word = ((uint32_t)data[i]     << 24)
+                      | ((uint32_t)data[i + 1] << 16)
+                      | ((uint32_t)data[i + 2] << 8)
+                      |  (uint32_t)data[i + 3];
+        CRC->DR = word;
         i += 4;
     }
-    /* tail: 0-3 bytes, byte reads */
-    for (; i < size; i++) {
-        *(volatile uint8_t *)&CRC->DR = *(volatile const uint8_t *)(address + i);
+
+    if (i < size) {
+        uint32_t word = 0;
+        for (uint32_t j = 0; i + j < size; j++) {
+            word |= (uint32_t)data[i + j] << (24 - 8 * j);
+        }
+        CRC->DR = word;
+    }
+
+    uint32_t v = CRC->DR;
+    CRC->CR = CRC_CR_RESET;
+    return v;
+}
+
+/**
+ * @brief CRC32 of a flash region using the hardware CRC unit.
+ * @param address start address (4-byte aligned for the word loop).
+ * @param size number of bytes to checksum.
+ * @return CRC32 value.
+ *
+ * @note Flash words are byte-swapped so the CRC unit consumes bytes in memory
+ *       order (MSB-first). A trailing 1-3 bytes are zero-padded to a word.
+ */
+static uint32_t word_crc32(uint32_t address, uint32_t size) {
+    CRC->CR = CRC_CR_RESET;
+
+    uint32_t i = 0;
+    while (i + 4 <= size) {
+        CRC->DR = __REV(read_flash_word(address + i));
+        i += 4;
+    }
+
+    if (i < size) {
+        uint32_t word = 0;
+        for (uint32_t j = 0; i + j < size; j++) {
+            word |= (uint32_t)(*(volatile const uint8_t *)(address + i + j)) << (24 - 8 * j);
+        }
+        CRC->DR = word;
     }
 
     uint32_t v = CRC->DR;
@@ -83,7 +103,7 @@ bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t
     if (firmware_size == 0 || firmware_size > OTA_MAX_IMAGE_SIZE) return false;
     uint32_t address = (block == BLOCK_A) ? BLOCK_A_BEGIN : BLOCK_B_BEGIN;
     address += IMAGE_OFFSET;
-    return flash_crc32(address, firmware_size) == expected_crc;
+    return word_crc32(address, firmware_size) == expected_crc;
 }
 
 /**
@@ -95,7 +115,7 @@ bool verify_firmware_block(flash_block_t block, uint32_t firmware_size, uint32_t
  */
 bool verify_firmware_chunk(uint8_t *data, uint32_t size, uint32_t expected_crc) {
     if (size == 0) return false;
-    return crc32(data, size) == expected_crc;
+    return byte_crc32(data, size) == expected_crc;
 }
 
 /**
@@ -211,7 +231,7 @@ bool is_header_valid(const app_header_t *header) {
 bool header_validate_image(flash_block_t block, const app_header_t *header) {
     if (!is_header_valid(header)) return false;
     uint32_t base = block_base(block) + IMAGE_OFFSET;
-    return flash_crc32(base, header->size) == header->crc;
+    return word_crc32(base, header->size) == header->crc;
 }
 
 /**
@@ -234,7 +254,7 @@ static bool meta_record_blank(uint32_t slot) {
 
 static bool meta_record_valid(const boot_meta_t *r) {
     if (r->magic != META_MAGIC) return false;
-    uint32_t c = crc32((const uint8_t *)r, offsetof(boot_meta_t, crc));
+    uint32_t c = byte_crc32((const uint8_t *)r, offsetof(boot_meta_t, crc));
     return c == r->crc;
 }
 
@@ -310,7 +330,7 @@ HAL_StatusTypeDef meta_compact_and_erase(const boot_meta_t *latest) {
 
     boot_meta_t rec = *latest;
     rec.seq = 1;
-    rec.crc = crc32((const uint8_t *)&rec, offsetof(boot_meta_t, crc));
+    rec.crc = byte_crc32((const uint8_t *)&rec, offsetof(boot_meta_t, crc));
     return write_flash(META_BEGIN, (uint8_t *)&rec, sizeof rec);
 }
 
@@ -336,7 +356,7 @@ HAL_StatusTypeDef meta_write(const boot_meta_t *m) {
     boot_meta_t rec = *m;
     rec.magic = META_MAGIC;
     rec.seq   = meta_highest_seq() + 1;
-    rec.crc   = crc32((const uint8_t *)&rec, offsetof(boot_meta_t, crc));
+    rec.crc   = byte_crc32((const uint8_t *)&rec, offsetof(boot_meta_t, crc));
 
     return write_flash(META_BEGIN + slot * META_RECORD_SIZE,
                        (uint8_t *)&rec, sizeof rec);
